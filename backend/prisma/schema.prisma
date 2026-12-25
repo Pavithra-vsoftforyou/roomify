@@ -1,0 +1,113 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum RoomType {
+  SINGLE
+  DOUBLE
+  TWIN
+  SUITE
+  FAMILY
+
+  @@map("room_type")
+}
+
+/// Physical condition of a room. Whether it is free on a date comes from its bookings.
+enum RoomStatus {
+  ACTIVE
+  MAINTENANCE
+
+  @@map("room_status")
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CHECKED_IN
+  CHECKED_OUT
+  CANCELLED
+
+  @@map("booking_status")
+}
+
+model Hotel {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @db.VarChar(150)
+  address   String   @db.VarChar(255)
+  city      String   @db.VarChar(100)
+  country   String   @db.VarChar(100)
+  phone     String?  @db.VarChar(30)
+  email     String?  @db.VarChar(255)
+  /// ISO 4217 code used for this hotel's room prices.
+  currency  String   @db.Char(3)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  rooms Room[]
+
+  @@index([city])
+  @@map("hotels")
+}
+
+model Room {
+  id            String     @id @default(uuid()) @db.Uuid
+  hotelId       String     @map("hotel_id") @db.Uuid
+  roomNumber    String     @map("room_number") @db.VarChar(20)
+  type          RoomType
+  capacity      Int        @db.SmallInt
+  pricePerNight Decimal    @map("price_per_night") @db.Decimal(12, 2)
+  status        RoomStatus @default(ACTIVE)
+  createdAt     DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  hotel    Hotel     @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+  bookings Booking[]
+
+  @@unique([hotelId, roomNumber])
+  @@map("rooms")
+}
+
+model Customer {
+  id        String   @id @default(uuid()) @db.Uuid
+  firstName String   @map("first_name") @db.VarChar(100)
+  lastName  String   @map("last_name") @db.VarChar(100)
+  email     String   @unique @db.VarChar(255)
+  phone     String?  @db.VarChar(30)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  bookings Booking[]
+
+  @@map("customers")
+}
+
+model Booking {
+  id           String        @id @default(uuid()) @db.Uuid
+  reference    String        @unique @db.VarChar(20)
+  customerId   String        @map("customer_id") @db.Uuid
+  roomId       String        @map("room_id") @db.Uuid
+  checkInDate  DateTime      @map("check_in_date") @db.Date
+  checkOutDate DateTime      @map("check_out_date") @db.Date
+  guestCount   Int           @map("guest_count") @db.SmallInt
+  /// Price and currency are copied at booking time so later price changes don't alter them.
+  totalAmount  Decimal       @map("total_amount") @db.Decimal(12, 2)
+  currency     String        @db.Char(3)
+  status       BookingStatus @default(PENDING)
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  room     Room     @relation(fields: [roomId], references: [id], onDelete: Restrict)
+
+  @@index([roomId, checkInDate, checkOutDate])
+  @@index([customerId])
+  @@index([createdAt])
+  @@map("bookings")
+}
