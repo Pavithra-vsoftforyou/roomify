@@ -1,3 +1,12 @@
+// Roomify (BookMesh) database. PostgreSQL only.
+//
+// Tables are grouped below as: people, properties, bookings, availability and pricing, money, audit.
+// A few rules live in SQL rather than here, because Prisma can't express them:
+//   - booking_rooms has an EXCLUDE constraint so one physical room can never hold two
+//     overlapping stays (see the init migration).
+//   - check constraints keep check-out after check-in and inventory counts sane.
+//   - a trigger releases a booking's rooms when it is cancelled or marked no-show.
+
 generator client {
   provider            = "prisma-client"
   output              = "../src/generated/prisma"
@@ -9,20 +18,23 @@ datasource db {
   provider = "postgresql"
 }
 
-enum RoomType {
-  SINGLE
-  DOUBLE
-  TWIN
-  SUITE
-  FAMILY
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
 
-  @@map("room_type")
+enum UserRole {
+  ADMIN
+  STAFF
+  CUSTOMER
+
+  @@map("user_role")
 }
 
-/// Physical condition of a room. Whether it is free on a date comes from its bookings.
+/// Physical condition of a room. Whether it is free on a date comes from booking_rooms.
 enum RoomStatus {
   ACTIVE
   MAINTENANCE
+  OUT_OF_SERVICE
 
   @@map("room_status")
 }
@@ -33,81 +45,464 @@ enum BookingStatus {
   CHECKED_IN
   CHECKED_OUT
   CANCELLED
+  NO_SHOW
 
   @@map("booking_status")
 }
 
-model Hotel {
-  id        String   @id @default(uuid()) @db.Uuid
-  name      String   @db.VarChar(150)
-  address   String   @db.VarChar(255)
-  city      String   @db.VarChar(100)
-  country   String   @db.VarChar(100)
-  phone     String?  @db.VarChar(30)
-  email     String?  @db.VarChar(255)
-  /// ISO 4217 code used for this hotel's room prices.
-  currency  String   @db.Char(3)
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+enum PaymentMethod {
+  CARD
+  UPI
+  BANK_TRANSFER
+  CASH
+  PAY_AT_HOTEL
 
-  rooms Room[]
-
-  @@index([city])
-  @@map("hotels")
+  @@map("payment_method")
 }
 
-model Room {
-  id            String     @id @default(uuid()) @db.Uuid
-  hotelId       String     @map("hotel_id") @db.Uuid
-  roomNumber    String     @map("room_number") @db.VarChar(20)
-  type          RoomType
-  capacity      Int        @db.SmallInt
-  pricePerNight Decimal    @map("price_per_night") @db.Decimal(12, 2)
-  status        RoomStatus @default(ACTIVE)
-  createdAt     DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt     DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+enum PaymentStatus {
+  PENDING
+  AUTHORIZED
+  CAPTURED
+  FAILED
+  REFUNDED
 
-  hotel    Hotel     @relation(fields: [hotelId], references: [id], onDelete: Restrict)
-  bookings Booking[]
-
-  @@unique([hotelId, roomNumber])
-  @@map("rooms")
+  @@map("payment_status")
 }
 
+/// Why a day's price differs from the room type's base price.
+enum PricingReason {
+  WEEKEND
+  SEASONAL
+  EVENT
+  MANUAL
+
+  @@map("pricing_reason")
+}
+
+/// Where a double-booking attempt was stopped: the pre-check on Guest Details, or the booking transaction itself.
+enum ConflictStage {
+  VALIDATION
+  CONFIRMATION
+
+  @@map("conflict_stage")
+}
+
+/// PREVENTED: the attempt was refused. RESOLVED: the same guest later booked something else for those dates.
+enum ConflictStatus {
+  PREVENTED
+  RESOLVED
+
+  @@map("conflict_status")
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  STATUS_CHANGE
+  LOGIN
+  LOGOUT
+
+  @@map("audit_action")
+}
+
+// ---------------------------------------------------------------------------
+// People
+// ---------------------------------------------------------------------------
+
+/// A login. Admins and staff run the console; a customer's login links to their Customer profile.
+model User {
+  id           String    @id @default(uuid()) @db.Uuid
+  email        String    @unique @db.VarChar(255)
+  /// Never a plain password. Hashed with scrypt or bcrypt by the app.
+  passwordHash String    @map("password_hash") @db.VarChar(255)
+  firstName    String    @map("first_name") @db.VarChar(100)
+  lastName     String    @map("last_name") @db.VarChar(100)
+  role         UserRole  @default(CUSTOMER)
+  isActive     Boolean   @default(true) @map("is_active")
+  lastLoginAt  DateTime? @map("last_login_at") @db.Timestamptz(3)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  customer  Customer?
+  auditLogs AuditLog[]
+
+  @@index([role])
+  @@map("users")
+}
+
+/// A guest who books. Exists without a login, so walk-in and phone bookings work.
 model Customer {
   id        String   @id @default(uuid()) @db.Uuid
+  /// Set once the guest registers.
+  userId    String?  @unique @map("user_id") @db.Uuid
   firstName String   @map("first_name") @db.VarChar(100)
   lastName  String   @map("last_name") @db.VarChar(100)
   email     String   @unique @db.VarChar(255)
   phone     String?  @db.VarChar(30)
+  address   String?  @db.VarChar(255)
+  city      String?  @db.VarChar(100)
+  country   String?  @db.VarChar(100)
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  bookings Booking[]
+  user      User?             @relation(fields: [userId], references: [id], onDelete: SetNull)
+  bookings  Booking[]
+  payments  Payment[]
+  conflicts BookingConflict[]
 
+  @@index([lastName, firstName])
   @@map("customers")
 }
 
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+model Hotel {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @db.VarChar(150)
+  /// URL-safe name, such as "grand-azure".
+  slug        String   @unique @db.VarChar(160)
+  description String?  @db.Text
+  address     String   @db.VarChar(255)
+  city        String   @db.VarChar(100)
+  state       String?  @db.VarChar(100)
+  country     String   @db.VarChar(100)
+  phone       String?  @db.VarChar(30)
+  email       String?  @db.VarChar(255)
+  /// 1 to 5.
+  starRating  Int      @default(3) @map("star_rating") @db.SmallInt
+  /// Short collection label on cards, such as "Luxury Collection".
+  tagline     String?  @db.VarChar(60)
+  /// Average guest rating, 1.0 to 5.0.
+  rating      Decimal  @default(4.5) @db.Decimal(2, 1)
+  reviewCount Int      @default(0) @map("review_count")
+  /// Property-wide facilities, such as "Pool" or "Spa". Room amenities live on RoomType.
+  amenities   String[] @default([])
+  /// ISO 4217 code used for every price under this hotel.
+  currency    String   @db.Char(3)
+  /// IANA zone that decides when a night starts, such as Asia/Kolkata.
+  timezone    String   @default("UTC") @db.VarChar(64)
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  roomTypes    RoomType[]
+  rooms        Room[]
+  bookings     Booking[]
+  inventory    Inventory[]
+  dailyPricing DailyPricing[]
+  conflicts    BookingConflict[]
+  images       HotelImage[]
+
+  @@index([city])
+  @@index([isActive])
+  @@map("hotels")
+}
+
+/// A photo of a hotel, uploaded from the admin console and stored on the API server's disk.
+/// `sortOrder` is the gallery order; exactly one image per hotel is the cover (`isPrimary`),
+/// enforced by a partial unique index in the migration.
+model HotelImage {
+  id        String   @id @default(uuid()) @db.Uuid
+  hotelId   String   @map("hotel_id") @db.Uuid
+  /// Path under the API's /uploads route, such as /uploads/hotels/<hotelId>/<file>.webp.
+  url       String   @db.VarChar(500)
+  altText   String?  @map("alt_text") @db.VarChar(200)
+  mimeType  String   @map("mime_type") @db.VarChar(40)
+  sizeBytes Int      @map("size_bytes")
+  sortOrder Int      @default(0) @map("sort_order")
+  isPrimary Boolean  @default(false) @map("is_primary")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  hotel Hotel @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+
+  @@index([hotelId, sortOrder])
+  @@map("hotel_images")
+}
+
+/// What a hotel sells: "Deluxe King", "Suite". Pricing and inventory are per room type.
+model RoomType {
+  id           String   @id @default(uuid()) @db.Uuid
+  hotelId      String   @map("hotel_id") @db.Uuid
+  name         String   @db.VarChar(100)
+  /// Short stable code within the hotel, such as "DLX".
+  code         String   @db.VarChar(20)
+  description  String?  @db.Text
+  maxGuests    Int      @map("max_guests") @db.SmallInt
+  bedType      String?  @map("bed_type") @db.VarChar(50)
+  sizeSqFt     Int?     @map("size_sq_ft") @db.SmallInt
+  /// Price for a night with no DailyPricing override.
+  basePrice    Decimal  @map("base_price") @db.Decimal(12, 2)
+  /// Friday and Saturday nights, when no DailyPricing override exists. Null means basePrice.
+  weekendPrice Decimal? @map("weekend_price") @db.Decimal(12, 2)
+  amenities    String[] @default([])
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  hotel        Hotel             @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  rooms        Room[]
+  bookingRooms BookingRoom[]
+  conflicts    BookingConflict[]
+  inventory    Inventory[]
+  dailyPricing DailyPricing[]
+
+  @@unique([hotelId, code])
+  @@index([hotelId])
+  @@map("room_types")
+}
+
+/// A physical room with a door number. Bookings are pinned to these so two guests never share one.
+model Room {
+  id         String     @id @default(uuid()) @db.Uuid
+  hotelId    String     @map("hotel_id") @db.Uuid
+  roomTypeId String     @map("room_type_id") @db.Uuid
+  roomNumber String     @map("room_number") @db.VarChar(20)
+  floor      Int?       @db.SmallInt
+  status     RoomStatus @default(ACTIVE)
+  /// Room-specific extras such as "Sea View" or "Balcony". Type-wide amenities live on RoomType.
+  facilities String[]   @default([])
+  notes      String?    @db.Text
+  createdAt  DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  hotel        Hotel             @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  roomType     RoomType          @relation(fields: [roomTypeId], references: [id], onDelete: Restrict)
+  bookingRooms BookingRoom[]
+  conflicts    BookingConflict[]
+
+  @@unique([hotelId, roomNumber])
+  @@index([roomTypeId, status])
+  @@map("rooms")
+}
+
+// ---------------------------------------------------------------------------
+// Bookings
+// ---------------------------------------------------------------------------
+
+/// One reservation by one customer at one hotel. The rooms it holds are in booking_rooms.
 model Booking {
-  id           String        @id @default(uuid()) @db.Uuid
-  reference    String        @unique @db.VarChar(20)
-  customerId   String        @map("customer_id") @db.Uuid
-  roomId       String        @map("room_id") @db.Uuid
-  checkInDate  DateTime      @map("check_in_date") @db.Date
-  checkOutDate DateTime      @map("check_out_date") @db.Date
-  guestCount   Int           @map("guest_count") @db.SmallInt
-  /// Price and currency are copied at booking time so later price changes don't alter them.
-  totalAmount  Decimal       @map("total_amount") @db.Decimal(12, 2)
-  currency     String        @db.Char(3)
-  status       BookingStatus @default(PENDING)
-  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt    DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  id                 String        @id @default(uuid()) @db.Uuid
+  /// Shown to the guest, such as RMF-7134-CH.
+  reference          String        @unique @db.VarChar(20)
+  customerId         String        @map("customer_id") @db.Uuid
+  hotelId            String        @map("hotel_id") @db.Uuid
+  checkInDate        DateTime      @map("check_in_date") @db.Date
+  /// The morning the guest leaves. The room is free again on this date.
+  checkOutDate       DateTime      @map("check_out_date") @db.Date
+  guestCount         Int           @map("guest_count") @db.SmallInt
+  adultCount         Int           @default(1) @map("adult_count") @db.SmallInt
+  childCount         Int           @default(0) @map("child_count") @db.SmallInt
+  /// Who is staying. May differ from the account holder.
+  guestName          String?       @map("guest_name") @db.VarChar(200)
+  guestEmail         String?       @map("guest_email") @db.VarChar(255)
+  status             BookingStatus @default(PENDING)
+  /// Sum of the room lines before tax.
+  subtotal           Decimal       @db.Decimal(12, 2)
+  taxAmount          Decimal       @default(0) @map("tax_amount") @db.Decimal(12, 2)
+  /// Copied at booking time so later price changes don't alter a receipt.
+  totalAmount        Decimal       @map("total_amount") @db.Decimal(12, 2)
+  currency           String        @db.Char(3)
+  /// Client-generated key so a retried request can't create a second booking.
+  idempotencyKey     String?       @unique @map("idempotency_key") @db.VarChar(64)
+  specialRequests    String?       @map("special_requests") @db.Text
+  cancelledAt        DateTime?     @map("cancelled_at") @db.Timestamptz(3)
+  cancellationReason String?       @map("cancellation_reason") @db.VarChar(255)
+  createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  room     Room     @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  customer  Customer          @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  hotel     Hotel             @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+  rooms     BookingRoom[]
+  payments  Payment[]
+  /// Attempts by other guests that this booking blocked.
+  conflicts BookingConflict[]
 
-  @@index([roomId, checkInDate, checkOutDate])
+  @@index([hotelId, checkInDate, checkOutDate])
   @@index([customerId])
+  @@index([status])
   @@index([createdAt])
   @@map("bookings")
+}
+
+/// One physical room held by a booking for its dates. A group booking has several.
+/// The dates are copied from the booking so the database can refuse overlaps on its own.
+model BookingRoom {
+  id           String    @id @default(uuid()) @db.Uuid
+  bookingId    String    @map("booking_id") @db.Uuid
+  roomId       String    @map("room_id") @db.Uuid
+  /// Kept even if the room is later re-typed, so the receipt still says what was sold.
+  roomTypeId   String    @map("room_type_id") @db.Uuid
+  checkInDate  DateTime  @map("check_in_date") @db.Date
+  checkOutDate DateTime  @map("check_out_date") @db.Date
+  guestCount   Int       @map("guest_count") @db.SmallInt
+  /// Average rate actually charged, after DailyPricing.
+  nightlyRate  Decimal   @map("nightly_rate") @db.Decimal(12, 2)
+  nights       Int       @db.SmallInt
+  lineTotal    Decimal   @map("line_total") @db.Decimal(12, 2)
+  /// Set when the booking is cancelled or a no-show. Released rows no longer block the room.
+  releasedAt   DateTime? @map("released_at") @db.Timestamptz(3)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  booking  Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  room     Room     @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  roomType RoomType @relation(fields: [roomTypeId], references: [id], onDelete: Restrict)
+
+  @@unique([bookingId, roomId])
+  @@index([roomId, checkInDate, checkOutDate])
+  @@map("booking_rooms")
+}
+
+// ---------------------------------------------------------------------------
+// Availability and pricing, one row per room type per night
+// ---------------------------------------------------------------------------
+
+/// How many rooms of a type exist, are booked and are blocked on one night.
+/// Available = totalRooms - bookedRooms - blockedRooms. Lets the search page answer
+/// "any Deluxe free on the 26th?" without scanning booking_rooms.
+model Inventory {
+  id           String   @id @default(uuid()) @db.Uuid
+  hotelId      String   @map("hotel_id") @db.Uuid
+  roomTypeId   String   @map("room_type_id") @db.Uuid
+  date         DateTime @db.Date
+  totalRooms   Int      @map("total_rooms") @db.SmallInt
+  bookedRooms  Int      @default(0) @map("booked_rooms") @db.SmallInt
+  /// Held back for maintenance or by staff.
+  blockedRooms Int      @default(0) @map("blocked_rooms") @db.SmallInt
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  hotel    Hotel    @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  roomType RoomType @relation(fields: [roomTypeId], references: [id], onDelete: Cascade)
+
+  @@unique([roomTypeId, date])
+  @@index([hotelId, date])
+  @@map("inventory")
+}
+
+/// A night whose price differs from the room type's base price.
+model DailyPricing {
+  id         String        @id @default(uuid()) @db.Uuid
+  hotelId    String        @map("hotel_id") @db.Uuid
+  roomTypeId String        @map("room_type_id") @db.Uuid
+  date       DateTime      @db.Date
+  price      Decimal       @db.Decimal(12, 2)
+  reason     PricingReason @default(MANUAL)
+  note       String?       @db.VarChar(255)
+  createdAt  DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  hotel    Hotel    @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  roomType RoomType @relation(fields: [roomTypeId], references: [id], onDelete: Cascade)
+
+  @@unique([roomTypeId, date])
+  @@index([hotelId, date])
+  @@map("daily_pricing")
+}
+
+/// A double-booking attempt that was refused: who asked for what, which booking was in the way,
+/// and where it was caught. Written by the availability check and the booking transaction.
+model BookingConflict {
+  id                   String         @id @default(uuid()) @db.Uuid
+  hotelId              String         @map("hotel_id") @db.Uuid
+  roomTypeId           String         @map("room_type_id") @db.Uuid
+  /// The specific room that was contested, when the attempt had got as far as choosing one.
+  roomId               String?        @map("room_id") @db.Uuid
+  /// The existing booking that holds the room for those nights.
+  conflictingBookingId String?        @map("conflicting_booking_id") @db.Uuid
+  customerId           String?        @map("customer_id") @db.Uuid
+  /// The idempotency key of the refused request, so a retry can be matched to it.
+  attemptKey           String?        @map("attempt_key") @db.VarChar(64)
+  guestName            String?        @map("guest_name") @db.VarChar(200)
+  guestEmail           String?        @map("guest_email") @db.VarChar(255)
+  checkInDate          DateTime       @map("check_in_date") @db.Date
+  checkOutDate         DateTime       @map("check_out_date") @db.Date
+  requestedRooms       Int            @map("requested_rooms") @db.SmallInt
+  availableRooms       Int            @map("available_rooms") @db.SmallInt
+  /// What the refused stay would have cost, taxes included.
+  quotedAmount         Decimal?       @map("quoted_amount") @db.Decimal(12, 2)
+  currency             String         @db.Char(3)
+  stage                ConflictStage
+  status               ConflictStatus @default(PREVENTED)
+  reason               String         @db.VarChar(255)
+  /// The nights both stays wanted: the overlap of the attempt and the conflicting booking.
+  conflictStart        DateTime       @map("conflict_start") @db.Date
+  conflictEnd          DateTime       @map("conflict_end") @db.Date
+  detectedAt           DateTime       @default(now()) @map("detected_at") @db.Timestamptz(3)
+  resolvedAt           DateTime?      @map("resolved_at") @db.Timestamptz(3)
+
+  hotel              Hotel     @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  roomType           RoomType  @relation(fields: [roomTypeId], references: [id], onDelete: Cascade)
+  room               Room?     @relation(fields: [roomId], references: [id], onDelete: SetNull)
+  conflictingBooking Booking?  @relation(fields: [conflictingBookingId], references: [id], onDelete: SetNull)
+  customer           Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+
+  @@index([hotelId, detectedAt])
+  @@index([status, stage])
+  @@index([detectedAt])
+  @@map("booking_conflicts")
+}
+
+// ---------------------------------------------------------------------------
+// Money
+// ---------------------------------------------------------------------------
+
+/// One attempt to take or return money for a booking. A booking can have several
+/// (a deposit, the balance, a refund).
+model Payment {
+  id                String        @id @default(uuid()) @db.Uuid
+  bookingId         String        @map("booking_id") @db.Uuid
+  customerId        String        @map("customer_id") @db.Uuid
+  amount            Decimal       @db.Decimal(12, 2)
+  currency          String        @db.Char(3)
+  method            PaymentMethod
+  status            PaymentStatus @default(PENDING)
+  /// Gateway name, such as "razorpay" or "stripe". Null for cash.
+  provider          String?       @db.VarChar(50)
+  /// The gateway's own id for this charge, for reconciliation.
+  providerReference String?       @map("provider_reference") @db.VarChar(100)
+  /// Client-generated key so a retried charge can't bill twice.
+  idempotencyKey    String?       @unique @map("idempotency_key") @db.VarChar(64)
+  failureReason     String?       @map("failure_reason") @db.VarChar(255)
+  paidAt            DateTime?     @map("paid_at") @db.Timestamptz(3)
+  refundedAt        DateTime?     @map("refunded_at") @db.Timestamptz(3)
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  booking  Booking  @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  @@index([bookingId])
+  @@index([customerId])
+  @@index([status])
+  @@map("payments")
+}
+
+// ---------------------------------------------------------------------------
+// Audit
+// ---------------------------------------------------------------------------
+
+/// Who changed what, and how it looked before and after. Rows are never updated or deleted.
+model AuditLog {
+  id         String      @id @default(uuid()) @db.Uuid
+  /// Null for changes made by the system, such as a scheduled release.
+  userId     String?     @map("user_id") @db.Uuid
+  action     AuditAction
+  /// Table name, such as "bookings".
+  entityType String      @map("entity_type") @db.VarChar(50)
+  entityId   String?     @map("entity_id") @db.Uuid
+  before     Json?
+  after      Json?
+  ipAddress  String?     @map("ip_address") @db.VarChar(45)
+  userAgent  String?     @map("user_agent") @db.VarChar(255)
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId])
+  @@index([userId])
+  @@index([createdAt])
+  @@map("audit_logs")
 }

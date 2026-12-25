@@ -29,6 +29,9 @@ const envSchema = z.object({
     .string({ error: "is required" })
     .regex(/^postgres(ql)?:\/\//, "must start with postgresql://"),
   APP_TIMEZONE: z.string().default("UTC").refine(isTimeZone, "must be an IANA time zone"),
+  AUTH_SECRET: z.string({ error: "is required" }).min(32, "must be at least 32 characters"),
+  /** Folder for uploaded files, relative to the backend folder unless absolute. Served at /uploads. */
+  UPLOADS_DIR: z.string().min(1).default("uploads"),
 });
 
 const parsed = envSchema.safeParse(process.env);

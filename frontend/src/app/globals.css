@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  /* Cool grey page, white cards, navy ink, gold accent. */
+  --canvas: #f6f7fa;
+  --surface: #ffffff;
+  --ink: #111827;
+  --muted: #6b7280;
+  --line: #e5e7eb;
+  --navy: #111827;
+  --navy-deep: #0f1526;
+  --navy-soft: #1f2937;
+  --gold: #c9a85c;
+  --gold-soft: #f7f1e3;
+  --gold-ink: #8a6d2b;
+  --accent: #111827;
+  --accent-soft: #e5e7eb;
+  --accent-ink: #111827;
+  --on-accent: #ffffff;
+  --info: #2563eb;
+  --info-soft: #dbeafe;
+  --info-ink: #1e40af;
+  --positive: #15803d;
+  --positive-soft: #dcfce7;
+  --warning: #b45309;
+  --warning-soft: #fef3c7;
+  --negative: #dc2626;
+  --negative-soft: #fee2e2;
+}
+
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-navy: var(--navy);
+  --color-navy-deep: var(--navy-deep);
+  --color-navy-soft: var(--navy-soft);
+  --color-gold: var(--gold);
+  --color-gold-soft: var(--gold-soft);
+  --color-gold-ink: var(--gold-ink);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-ink: var(--accent-ink);
+  --color-on-accent: var(--on-accent);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-info-ink: var(--info-ink);
+  --color-positive: var(--positive);
+  --color-positive-soft: var(--positive-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-negative: var(--negative);
+  --color-negative-soft: var(--negative-soft);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+@layer base {
+  body {
+    background: var(--canvas);
+    color: var(--ink);
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--gold);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .drawer::backdrop {
+    background: rgb(0 0 0 / 0.5);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .drawer {
+      transition: translate 200ms ease-out;
+    }
+
+    .drawer[open] {
+      translate: 0;
+
+      @starting-style {
+        translate: -100%;
+      }
+    }
+  }
+}
+
+/* Toasts slide down from the top edge. */
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-0.5rem);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

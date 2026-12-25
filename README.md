@@ -3,15 +3,15 @@ Distributed Hotel Booking &amp; Inventory Management System
 
 Two separate applications:
 
-- `frontend/`: the admin dashboard (Next.js, TypeScript, Tailwind CSS)
+- `frontend/`: the public booking site and the admin console (Next.js, TypeScript, Tailwind CSS)
 - `backend/`: the REST API (Express, TypeScript, Prisma, PostgreSQL)
 
-The app's display name is set in one place, `frontend/config/site.ts`. The database is `bookmesh_db`.
+The app's display name is set in one place, `frontend/src/config/site.ts`. The database is `roomify_db`.
 
 ## What you need
 
 - Node.js 22.12 or newer
-- PostgreSQL running on this computer (pgAdmin is optional, for browsing the data)
+- PostgreSQL running on this computer (pgAdmin is optional, for browsing the data), or Docker: `docker compose up -d` starts PostgreSQL 16 and Redis 7 with the settings in `docker-compose.yml`
 
 ## First-time setup
 
@@ -24,7 +24,7 @@ The app's display name is set in one place, `frontend/config/site.ts`. The datab
 
 2. Copy `backend/.env.example` to `backend/.env`. In `.env`, replace `YOUR_USER` and `YOUR_PASSWORD` with your PostgreSQL login, and set `APP_TIMEZONE` to your hotels' time zone.
 
-3. Create `bookmesh_db` and its tables. If the database doesn't exist yet, this command creates it:
+3. Create `roomify_db` and its tables. If the database doesn't exist yet, this command creates it:
 
    ```
    npm run db:setup
@@ -61,7 +61,8 @@ cd frontend
 npm run dev
 ```
 
-- Dashboard: http://localhost:3000
+- Public site: http://localhost:3000
+- Admin console: http://localhost:3000/admin
 - Health check: http://127.0.0.1:4000/api/v1/health
 
 For production builds, run `npm run build` and then `npm run start` in each folder.
@@ -70,7 +71,7 @@ For production builds, run `npm run build` and then `npm run start` in each fold
 
 ```
 backend/
-  prisma/schema.prisma   Tables: hotels, rooms, customers, bookings
+  prisma/schema.prisma   Tables: users, customers, hotels, room_types, rooms, bookings, booking_rooms, inventory, daily_pricing, payments, audit_logs (explained in prisma/README.md)
   prisma/migrations/     SQL applied to the database, in order
   prisma/seed.ts         Sample data for development
   src/config/            Environment variables, database connection, CORS
@@ -82,14 +83,22 @@ backend/
   src/app.ts             Builds the Express app
   src/server.ts          Starts it
 frontend/
-  app/                   Pages, layout and theme colours
-  components/ui/         General building blocks (card, badge, button)
-  components/layout/     Sidebar, mobile menu, page header
-  components/dashboard/  Dashboard sections
-  config/                App name, menu items, API address
-  lib/                   API client and formatting
-  services/              One function per API endpoint
-  types/                 Shapes of the API's responses
+  src/app/               Pages and the root layout (navbar, toasts, theme colours)
+  src/app/properties/    Property search and hotel details with room selection
+  src/app/checkout/      Booking form, then confirmation/ shows the receipt
+  src/app/my-stays/      A customer's bookings
+  src/app/login/         Login and register/ pages
+  src/app/admin/         Engine Console: dashboard, hotels, rooms, bookings, simulator
+  src/components/ui/     General building blocks (Button, Badge, Card, Toast)
+  src/components/layout/ Public navbar, admin sidebar shell, page header
+  src/components/hotel/  Public cards: hero search, property card, room card
+  src/components/booking/ Checkout summary and My Stays rows
+  src/components/admin/  Console sections: stat cards, recent bookings, concurrency lab
+  src/config/            App name, menu items, API address
+  src/lib/               API client, date maths, formatting, mock data
+  src/services/          One function per API endpoint
+  src/types/             Shared Hotel, Room, Booking and User shapes, and API response shapes
+docker-compose.yml       PostgreSQL 16 and Redis 7 for local development
 ```
 
 ## API
